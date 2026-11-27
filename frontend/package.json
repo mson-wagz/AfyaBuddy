@@ -3,13 +3,13 @@
   "private": true,
   "version": "0.0.0",
   "type": "module",
- "scripts": {
-  "dev": "vite",
-  "build": "vite build",
-  "lint": "eslint .",
-  "preview": "vite preview",
-  "start:server": "node server.js"
-},
+  "scripts": {
+    "dev": "vite",
+    "build": "vite build",
+    "lint": "eslint .",
+    "preview": "vite preview",
+    "start:server": "node server.js"
+  },
   "dependencies": {
     "@google/generative-ai": "^0.24.1",
     "@radix-ui/react-progress": "^1.1.7",
@@ -19,6 +19,7 @@
     "cors": "^2.8.5",
     "dotenv": "^16.6.0",
     "express": "^5.1.0",
+    "firebase": "^13.4.0",
     "lucide-react": "^0.523.0",
     "openai": "^5.8.2",
     "react": "^19.1.0",

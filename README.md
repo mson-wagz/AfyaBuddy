@@ -6,17 +6,21 @@ Afyabuddy is a multi-agent AI-powered first aid and health assistant platform, b
 
 ## Table of Contents
 
-- [Features](#features)
-- [Project Structure](#project-structure)
-- [Installation](#installation)
-- [Configuration](#configuration)
-- [Running the Project](#running-the-project)
-- [API Usage](#api-usage)
-- [Customizing](#customizing)
-- [Understanding Your Crew](#understanding-your-crew)
-- [Frontend Deployment](#frontend-deployment)
-- [Support](#support)
-- [License](#license)
+- [AfyaBuddy Crew](#afyabuddy-crew)
+  - [Table of Contents](#table-of-contents)
+  - [Features](#features)
+  - [Project Structure](#project-structure)
+  - [Installation](#installation)
+  - [Configuration](#configuration)
+  - [Running the Project](#running-the-project)
+  - [API Usage](#api-usage)
+    - [First Aid Steps](#first-aid-steps)
+    - [Translation](#translation)
+  - [Customizing](#customizing)
+  - [Understanding Your Crew](#understanding-your-crew)
+  - [Frontend Deployment](#frontend-deployment)
+  - [Support](#support)
+  - [License](#license)
 
 ---
 

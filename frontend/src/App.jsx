@@ -47,10 +47,7 @@ import logo from "./assets/afyabuddy-logo.png"
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "./components/ui/select"
 
 // Import AI services
-import {
-  translateTextGoogle,
-  analyzeFacialHealthTensorFlow,
-} from "./lib/ai-services"
+import { translateTextGoogle } from "./lib/ai-services"
 
 /* ------------------------------------------------------------------ */
 /*  BRAND                                                              */
@@ -58,7 +55,6 @@ import {
 /*  Ink   #03302F  (dark pill buttons)   Page  #F1FAF7                 */
 /* ------------------------------------------------------------------ */
 const BRAND_GRADIENT = "bg-[#02595A]"
-const BRAND_GRADIENT_HOVER = "hover:bg-[#014647]"
 
 // Toggle switches: visible border in both themes, teal when ON, grey when OFF
 const switchClass = (darkMode) =>
@@ -241,6 +237,39 @@ async function getTranslationFromBackend(text, targetLanguage) {
 }
 
 /* ------------------------------------------------------------------ */
+/*  SITUATION ASSESSMENT: photo + description -> structured result     */
+/* ------------------------------------------------------------------ */
+
+// Shrinks any image source (video frame, bitmap) to max 768px and returns a JPEG data URL.
+// Small images upload fast on mobile data and keep the request under the server limit.
+const toJpegDataUrl = (source, width, height) => {
+  const scale = Math.min(1, 768 / Math.max(width, height))
+  const canvas = document.createElement("canvas")
+  canvas.width = Math.round(width * scale)
+  canvas.height = Math.round(height * scale)
+  canvas.getContext("2d").drawImage(source, 0, 0, canvas.width, canvas.height)
+  return canvas.toDataURL("image/jpeg", 0.7)
+}
+
+const dataUrlToBase64 = (dataUrl) => dataUrl.split(",")[1]
+
+async function assessSituationFromBackend({ imageBase64, description, language }) {
+  const response = await fetch(`${BACKEND_URL}/api/assess-situation`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ image_base64: imageBase64 || null, description: description || "", language }),
+  })
+  if (!response.ok) throw new Error("Failed to assess the situation")
+  return await response.json()
+}
+
+const SEVERITY_STYLES = {
+  minor: "bg-[#DDF5EE] text-[#02595A]",
+  moderate: "bg-yellow-100 text-yellow-800",
+  severe: "bg-[#FD7963] text-white",
+}
+
+/* ------------------------------------------------------------------ */
 /*  CLINICS: backend call + response cleanup                           */
 /* ------------------------------------------------------------------ */
 
@@ -333,10 +362,21 @@ async function getNearbyClinicsFromBackend(latitude, longitude) {
 }
 
 function FirstAidInstructions({ data, darkMode }) {
-  if (!data || typeof data !== "object" || Array.isArray(data)) return null;
+  if (!data || typeof data !== "object" || Array.isArray(data)) return null
 
   return (
     <div>
+      {/* Only present on situation assessments */}
+      {data.severity && (
+        <div className="mb-3 space-y-2">
+          <div className="flex flex-wrap items-center gap-2">
+            <Badge className={SEVERITY_STYLES[data.severity] || ""}>{String(data.severity).toUpperCase()}</Badge>
+            {data.confidence && <Badge variant="outline">Confidence: {data.confidence}</Badge>}
+          </div>
+          {data.situation && <p className="text-sm">{data.situation}</p>}
+        </div>
+      )}
+
       {data.title && (
         <h3 className={`font-bold mb-2 text-lg ${darkMode ? "text-yellow-300" : "text-[#02595A]"}`}>{data.title}</h3>
       )}
@@ -417,9 +457,461 @@ function FirstAidInstructions({ data, darkMode }) {
           </ul>
         </div>
       )}
+
+      {data.follow_up_question && <p className="mt-3 text-sm font-semibold">{data.follow_up_question}</p>}
     </div>
-  );
+  )
 }
+
+/* ------------------------------------------------------------------ */
+/*  SITUATION SCANNER                                                  */
+/*  Replaces the old facial-expression scan. Looks at the scene        */
+/*  (injury, hazards, surroundings) plus what the user describes.      */
+/* ------------------------------------------------------------------ */
+function SituationScanner({ language, darkMode, mutedText, onAssessed }) {
+  const videoRef = useRef(null)
+  const streamRef = useRef(null)
+  const lastImageRef = useRef(null)
+  const fileRef = useRef(null)
+  const [cameraOn, setCameraOn] = useState(false)
+  const [description, setDescription] = useState("")
+  const [loading, setLoading] = useState(false)
+  const [result, setResult] = useState(null)
+  const [error, setError] = useState("")
+
+  const stopCamera = useCallback(() => {
+    streamRef.current?.getTracks().forEach((t) => t.stop())
+    streamRef.current = null
+    setCameraOn(false)
+  }, [])
+
+  // Turn the camera off when leaving the tab
+  useEffect(() => stopCamera, [stopCamera])
+
+  // Attach the stream once the <video> element exists
+  useEffect(() => {
+    if (cameraOn && videoRef.current) videoRef.current.srcObject = streamRef.current
+  }, [cameraOn])
+
+  const startCamera = async () => {
+    setError("")
+    try {
+      streamRef.current = await navigator.mediaDevices.getUserMedia({
+        video: { facingMode: "environment" },
+      })
+      setCameraOn(true)
+    } catch {
+      setError("Camera unavailable. You can upload a photo or describe the situation instead.")
+    }
+  }
+
+  const runAssessment = async (imageBase64) => {
+    setLoading(true)
+    setError("")
+    try {
+      const data = await assessSituationFromBackend({ imageBase64, description, language })
+      setResult(data)
+      onAssessed?.()
+    } catch (err) {
+      console.error("Situation assessment failed:", err)
+      setError("Couldn't assess the situation. If someone is in danger, call 999 or 112 now.")
+    } finally {
+      setLoading(false)
+    }
+  }
+
+  const assessFromCamera = () => {
+    const v = videoRef.current
+    if (!v || !v.videoWidth) return
+    lastImageRef.current = dataUrlToBase64(toJpegDataUrl(v, v.videoWidth, v.videoHeight))
+    stopCamera()
+    runAssessment(lastImageRef.current)
+  }
+
+  const assessFromFile = async (e) => {
+    const file = e.target.files?.[0]
+    e.target.value = ""
+    if (!file) return
+    try {
+      const bmp = await createImageBitmap(file)
+      lastImageRef.current = dataUrlToBase64(toJpegDataUrl(bmp, bmp.width, bmp.height))
+      runAssessment(lastImageRef.current)
+    } catch {
+      setError("That photo couldn't be read. Try another one.")
+    }
+  }
+
+  // Used for follow-up answers and description-only assessments (re-uses the last photo if there is one)
+  const assessFromDescription = () => runAssessment(lastImageRef.current || null)
+
+  return (
+    <div className="space-y-4">
+      {cameraOn && (
+        <video ref={videoRef} autoPlay playsInline muted className="w-full max-h-72 rounded-2xl bg-black object-cover" />
+      )}
+
+      <Input
+        className="rounded-full px-5"
+        placeholder="What happened? (optional, e.g. fell from a motorbike)"
+        value={description}
+        onChange={(e) => setDescription(e.target.value)}
+      />
+
+      <div className="flex flex-wrap gap-2">
+        {!cameraOn ? (
+          <Button
+            onClick={startCamera}
+            disabled={loading}
+            className="inline-flex items-center justify-center gap-2 whitespace-nowrap rounded-full px-5 bg-[#03302F] hover:bg-[#02595A] text-white"
+          >
+            <Eye className="w-4 h-4" /> Open camera
+          </Button>
+        ) : (
+          <Button
+            onClick={assessFromCamera}
+            disabled={loading}
+            className="inline-flex items-center justify-center gap-2 whitespace-nowrap rounded-full px-5 bg-[#FD7963] hover:bg-[#f2644d] text-white"
+          >
+            Assess this situation
+          </Button>
+        )}
+
+        <input ref={fileRef} type="file" accept="image/*" onChange={assessFromFile} className="hidden" />
+        <Button
+          variant="outline"
+          onClick={() => fileRef.current?.click()}
+          disabled={loading}
+          className="inline-flex items-center justify-center gap-2 whitespace-nowrap rounded-full px-5 border border-[#02595A] text-[#02595A]"
+        >
+          <Upload className="w-4 h-4" /> Upload photo
+        </Button>
+
+        {!cameraOn && description.trim() && (
+          <Button
+            variant="outline"
+            onClick={assessFromDescription}
+            disabled={loading}
+            className="inline-flex items-center justify-center gap-2 whitespace-nowrap rounded-full px-5 border border-[#02595A] text-[#02595A]"
+          >
+            Assess from description
+          </Button>
+        )}
+      </div>
+
+      <p className={`text-xs ${mutedText}`}>Photos are sent to our AI service for analysis and are not stored.</p>
+
+      {loading && (
+        <div className="flex items-center gap-2 text-sm">
+          <Loader2 className="w-4 h-4 animate-spin" /> Zuri is assessing the situation...
+        </div>
+      )}
+
+      {error && <p className="text-sm text-[#E0543D]">{error}</p>}
+
+      {result && !loading && (
+        <div className={`rounded-2xl p-4 space-y-3 ${darkMode ? "bg-gray-700/50" : "bg-[#DDF5EE]"}`}>
+          {result.severity === "severe" && (
+            <Button
+              onClick={() => window.open(`tel:${EMERGENCY_NUMBER}`, "_self")}
+              className="w-full rounded-full bg-[#FD7963] hover:bg-[#f2644d] text-white font-bold"
+            >
+              <Phone className="w-4 h-4 mr-2" /> Call {EMERGENCY_NUMBER} now
+            </Button>
+          )}
+
+          <FirstAidInstructions data={result} darkMode={darkMode} />
+
+          {result.follow_up_question && (
+            <p className={`text-xs ${mutedText}`}>
+              Type your answer in the box above, then tap "Assess from description".
+            </p>
+          )}
+        </div>
+      )}
+    </div>
+  )
+}
+
+/* ------------------------------------------------------------------ */
+/*  ZURI LIVE: voice conversation. Listen -> look -> think -> speak.   */
+/* ------------------------------------------------------------------ */
+function ZuriLive({ language, darkMode, mutedText }) {
+  const [active, setActive] = useState(false)
+  const [status, setStatus] = useState("idle") // idle | listening | thinking | speaking
+  const [turns, setTurns] = useState([])
+  const [items, setItems] = useState([])
+  const [severity, setSeverity] = useState("unknown")
+  const [cameraOn, setCameraOn] = useState(false)
+  const [typed, setTyped] = useState("")
+  const [error, setError] = useState("")
+
+  const videoRef = useRef(null)
+  const streamRef = useRef(null)
+  const recogRef = useRef(null)
+  const activeRef = useRef(false)
+  const historyRef = useRef([])
+  const scrollRef = useRef(null)
+  const listenRef = useRef(() => {})
+
+  const lang = language === "sw" ? "sw-KE" : "en-US"
+
+  const addTurn = (role, text) => {
+    historyRef.current = [...historyRef.current, { role, text }]
+    setTurns(historyRef.current)
+  }
+
+  useEffect(() => {
+    scrollRef.current?.scrollTo({ top: scrollRef.current.scrollHeight, behavior: "smooth" })
+  }, [turns])
+
+  // Attach the camera stream once the <video> element exists
+  useEffect(() => {
+    if (cameraOn && videoRef.current) videoRef.current.srcObject = streamRef.current
+  }, [cameraOn])
+
+  const stopListening = () => {
+    const r = recogRef.current
+    recogRef.current = null
+    try {
+      r?.abort()
+    } catch {
+      // already stopped
+    }
+  }
+
+  const speak = (text, onDone) => {
+    stopListening()
+    speechSynthesis.cancel()
+    const u = new SpeechSynthesisUtterance(text)
+    u.lang = lang
+    u.rate = 0.9
+    u.pitch = 1
+    u.onstart = () => setStatus("speaking")
+    u.onend = () => onDone?.()
+    u.onerror = () => onDone?.()
+    speechSynthesis.speak(u)
+  }
+
+  const sendToZuri = async (text) => {
+    stopListening()
+    setStatus("thinking")
+    setError("")
+
+    // One camera frame per turn
+    let imageBase64 = null
+    const v = videoRef.current
+    if (v && v.videoWidth) imageBase64 = dataUrlToBase64(toJpegDataUrl(v, v.videoWidth, v.videoHeight))
+
+    // History starts at the first user turn (the model expects a user message first)
+    const all = historyRef.current
+    const firstUser = all.findIndex((t) => t.role === "user")
+    const history = firstUser === -1 ? [] : all.slice(firstUser)
+
+    if (text) addTurn("user", text)
+
+    try {
+      const res = await fetch(`${BACKEND_URL}/api/coach`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ text, image_base64: imageBase64, history, language }),
+      })
+      if (!res.ok) throw new Error("bad response")
+      const data = await res.json()
+
+      addTurn("model", data.spoken_reply)
+      setSeverity(data.severity)
+      if (data.items_needed?.length) setItems(data.items_needed)
+      if (!activeRef.current) return
+      speak(data.spoken_reply, () => activeRef.current && listenRef.current())
+    } catch (err) {
+      console.error("Zuri turn failed:", err)
+      setError("Connection problem. If someone is in danger, call 999 or 112 now.")
+      if (activeRef.current) listenRef.current()
+    }
+  }
+
+  const listen = () => {
+    if (!activeRef.current) return
+    const SR = window.SpeechRecognition || window.webkitSpeechRecognition
+    if (!SR) {
+      setError("Voice input isn't supported on this browser. Type below instead.")
+      setStatus("idle")
+      return
+    }
+    const r = new SR()
+    r.lang = lang
+    r.continuous = false
+    r.interimResults = false
+    let gotResult = false
+    r.onstart = () => setStatus("listening")
+    r.onresult = (e) => {
+      gotResult = true
+      sendToZuri(e.results[0][0].transcript)
+    }
+    r.onerror = () => {}
+    r.onend = () => {
+      // Chrome stops after a silence: quietly start again
+      if (!gotResult && activeRef.current && recogRef.current === r) setTimeout(() => listenRef.current(), 300)
+    }
+    recogRef.current = r
+    try {
+      r.start()
+    } catch {
+      // already started
+    }
+  }
+  listenRef.current = listen
+
+  const start = async () => {
+    setError("")
+    activeRef.current = true
+    setActive(true)
+    historyRef.current = []
+    setTurns([])
+    setItems([])
+    setSeverity("unknown")
+
+    try {
+      streamRef.current = await navigator.mediaDevices.getUserMedia({ video: { facingMode: "environment" } })
+      setCameraOn(true)
+    } catch {
+      setError("Camera unavailable, so Zuri will rely on what you tell it.")
+    }
+
+    const greeting =
+      language === "sw"
+        ? "Niko hapa nawe. Pumua taratibu. Niambie, nini kinatokea?"
+        : "I'm here with you. Take a breath. Tell me what's happening."
+    addTurn("model", greeting)
+    speak(greeting, () => activeRef.current && listenRef.current())
+  }
+
+  const end = () => {
+    activeRef.current = false
+    setActive(false)
+    setStatus("idle")
+    stopListening()
+    speechSynthesis.cancel()
+    streamRef.current?.getTracks().forEach((t) => t.stop())
+    streamRef.current = null
+    setCameraOn(false)
+  }
+
+  // Stop everything when the user leaves the tab
+  useEffect(() => end, []) // eslint-disable-line react-hooks/exhaustive-deps
+
+  const submitTyped = (e) => {
+    e.preventDefault()
+    const text = typed.trim()
+    if (!text || status === "thinking") return
+    setTyped("")
+    speechSynthesis.cancel()
+    sendToZuri(text)
+  }
+
+  const STATUS_LABEL = {
+    idle: "Not started",
+    listening: "Listening...",
+    thinking: "Zuri is thinking...",
+    speaking: "Zuri is speaking...",
+  }
+
+  return (
+    <div className="space-y-4">
+      {!active ? (
+        <Button
+          onClick={start}
+          className="inline-flex items-center justify-center gap-2 whitespace-nowrap rounded-full px-6 py-6 text-base font-bold bg-[#FD7963] hover:bg-[#f2644d] text-white"
+        >
+          <Mic className="w-5 h-5" /> Talk to Zuri
+        </Button>
+      ) : (
+        <>
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <span className="flex items-center gap-2 text-sm font-semibold">
+              {status === "thinking" ? <Loader2 className="w-4 h-4 animate-spin" /> : <Volume2 className="w-4 h-4" />}
+              {STATUS_LABEL[status]}
+            </span>
+            <Button
+              onClick={end}
+              variant="outline"
+              className="inline-flex items-center gap-2 rounded-full border border-[#02595A] text-[#02595A]"
+            >
+              End call
+            </Button>
+          </div>
+
+          {severity === "severe" && (
+            <Button
+              onClick={() => window.open(`tel:${EMERGENCY_NUMBER}`, "_self")}
+              className="w-full inline-flex items-center justify-center gap-2 rounded-full bg-[#FD7963] hover:bg-[#f2644d] text-white font-bold"
+            >
+              <Phone className="w-4 h-4" /> Call {EMERGENCY_NUMBER} now
+            </Button>
+          )}
+
+          {cameraOn && (
+            <video ref={videoRef} autoPlay playsInline muted className="w-full max-h-56 rounded-2xl bg-black object-cover" />
+          )}
+
+          <div
+            ref={scrollRef}
+            className={`max-h-64 overflow-y-auto space-y-2 rounded-2xl p-3 ${darkMode ? "bg-gray-700/50" : "bg-[#DDF5EE]"}`}
+          >
+            {turns.map((turn, i) => (
+              <p
+                key={i}
+                className={`text-sm rounded-2xl px-3 py-2 w-fit max-w-[90%] ${
+                  turn.role === "user" ? "ml-auto bg-[#02595A] text-white" : darkMode ? "bg-gray-600" : "bg-white"
+                }`}
+              >
+                {turn.text}
+              </p>
+            ))}
+          </div>
+
+          {items.length > 0 && (
+            <div className="rounded-2xl border border-[#BFE9DD] p-3">
+              <p className="font-semibold text-sm mb-1">What you'll need</p>
+              <ul className="text-sm space-y-1">
+                {items.map((it, i) => (
+                  <li key={i}>
+                    <strong>{it.item}</strong>
+                    <span className={mutedText}> (no {it.item.toLowerCase()}? Use {it.alternative})</span>
+                  </li>
+                ))}
+              </ul>
+            </div>
+          )}
+
+          <form onSubmit={submitTyped} className="flex gap-2">
+            <Input
+              className="rounded-full px-5"
+              placeholder="Or type here if it's too loud to talk"
+              value={typed}
+              onChange={(e) => setTyped(e.target.value)}
+            />
+            <Button
+              type="submit"
+              disabled={!typed.trim() || status === "thinking"}
+              className="rounded-full bg-[#03302F] hover:bg-[#02595A] text-white"
+              title="Send"
+            >
+              <Send className="w-4 h-4" />
+            </Button>
+          </form>
+        </>
+      )}
+
+      {error && <p className="text-sm text-[#E0543D]">{error}</p>}
+      <p className={`text-xs ${mutedText}`}>
+        Zuri gives first aid guidance only and can't replace emergency services. Camera photos are sent for analysis and
+        are not stored.
+      </p>
+    </div>
+  )
+}
+
 const App = ({ onBack }) => {
   const [messages, setMessages] = useState([])
   const [input, setInput] = useState("")
@@ -439,15 +931,7 @@ const App = ({ onBack }) => {
   const [aiStatus, setAiStatus] = useState({
     location: "ready",
     translation: "ready",
-    facial: "ready",
-  })
-
-  // Vital signs (simulated demo data, still passed to the face analysis)
-  const [vitalSigns, setVitalSigns] = useState({
-    heartRate: 72,
-    temperature: 36.5,
-    oxygenLevel: 98,
-    bloodPressure: "120/80",
+    vision: "ready",
   })
 
   const [achievements, setAchievements] = useState([
@@ -469,11 +953,11 @@ const App = ({ onBack }) => {
     },
     {
       id: "3",
-      title: "Health Scanner",
-      description: "Completed 5 AI facial health analyses",
+      title: "Situation Scanner",
+      description: "Completed 5 situation scans",
       icon: "🔬",
       unlocked: false,
-      progress: 2,
+      progress: 0,
     },
     {
       id: "4",
@@ -536,16 +1020,8 @@ const App = ({ onBack }) => {
   const [isEmergencyMode, setIsEmergencyMode] = useState(false)
   const [sosCountdown, setSosCountdown] = useState(0)
 
-  // AI-powered features
-  const [, setCameraStream] = useState(null) // we only need the setter
-  const [isAnalyzingFace, setIsAnalyzingFace] = useState(false)
-  const [, setAiHealthAnalysis] = useState(null)
-  const [stressLevel, setStressLevel] = useState(0)
-  const [painLevel, setPainLevel] = useState(0)
-  const [mentalHealthScore, setMentalHealthScore] = useState(85)
-  const [environmentalAlerts, setEnvironmentalAlerts] = useState([])
+  // Demo-only coach and predictions
   const [aiCoachMessages, setAiCoachMessages] = useState([])
-  const [gestureControl, setGestureControl] = useState(false)
 
   const [healthPredictions] = useState([
     { condition: "Dehydration Risk", probability: 15, timeframe: "Next 2 hours", prevention: "Drink 500ml water" },
@@ -636,6 +1112,7 @@ const App = ({ onBack }) => {
     ? "bg-gray-800 border-gray-700 rounded-[28px]"
     : "bg-white border-[#E4F1EC] rounded-[28px] shadow-[0_20px_50px_-20px_rgba(2,89,90,0.25)]"
   const mutedText = darkMode ? "text-gray-400" : "text-[#4C6A64]"
+
   /* -------------------------- EFFECTS -------------------------- */
 
   // Re-fetch the last first-aid answer when the language changes
@@ -673,35 +1150,23 @@ const App = ({ onBack }) => {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [selectedLanguage])
 
-  // Welcome message + simulated vitals
+  // Welcome message
   useEffect(() => {
     const welcomeMessage = {
       id: "welcome",
       type: "assistant",
-      content: `🤖 Welcome to AfyaBuddy AI! I'm powered by advanced AI technology to provide you with:
+      content: `🤖 Welcome to AfyaBuddy AI! I'm here to help with:
 
-🩺 **OpenAI Medical Consultation** - Expert first aid guidance powered by GPT
-🌍 **Google Maps Location Services** - Smart clinic recommendations  
-🗣️ **Google Translate Support** - Real-time translation in English & Kiswahili
-👁️ **TensorFlow Facial Analysis** - AI-powered stress and wellness assessment
+🩺 **First aid guidance** - Clear steps for the situation you describe
+📷 **Photo assessment** - Upload a photo and I'll check the situation
+🗣️ **Translation** - English & Kiswahili
+📍 **Nearby clinics** - Find healthcare facilities close to you
 
-How can I assist you today? You can ask questions, upload images, or use voice commands!`,
+How can I assist you today? You can ask questions, upload a photo, or use voice commands!`,
       timestamp: new Date(),
       isAI: true,
     }
     setMessages([welcomeMessage])
-
-    // Simulated vital signs (demo only)
-    const interval = setInterval(() => {
-      setVitalSigns((prev) => ({
-        ...prev,
-        heartRate: Math.floor(Math.random() * 20) + 65,
-        temperature: Math.round((Math.random() * 2 + 36) * 10) / 10,
-        oxygenLevel: Math.floor(Math.random() * 5) + 95,
-      }))
-    }, 5000)
-
-    return () => clearInterval(interval)
   }, [])
 
   // SOS action. useCallback keeps it stable so the countdown effect doesn't re-fire.
@@ -879,20 +1344,35 @@ How can I assist you today? You can ask questions, upload images, or use voice c
     }
   }
 
-  const handleImageUpload = (event) => {
+  // Called by the scanner after each successful assessment
+  const handleScanCompleted = useCallback(() => {
+    setAchievements((prev) =>
+      prev.map((achievement) => {
+        if (achievement.id === "3" && !achievement.unlocked) {
+          const count = Math.min(5, Math.round((achievement.progress / 100) * 5) + 1)
+          return { ...achievement, progress: count * 20, unlocked: count >= 5 }
+        }
+        return achievement
+      }),
+    )
+  }, [])
+
+  // The chat photo is shrunk right away so the request stays small
+  const handleImageUpload = async (event) => {
     const file = event.target.files?.[0]
-    if (file) {
-      const reader = new FileReader()
-      reader.onload = (e) => {
-        setUploadedImage(e.target?.result)
-      }
-      reader.readAsDataURL(file)
+    event.target.value = ""
+    if (!file) return
+    try {
+      const bmp = await createImageBitmap(file)
+      setUploadedImage(toJpegDataUrl(bmp, bmp.width, bmp.height))
+    } catch {
+      alert("That photo couldn't be read. Try another one.")
     }
   }
 
   const handleSubmit = async (e) => {
-    e.preventDefault();
-    if (!input.trim() && !uploadedImage) return;
+    e.preventDefault()
+    if (!input.trim() && !uploadedImage) return
 
     const userMessage = {
       id: Date.now().toString(),
@@ -901,19 +1381,36 @@ How can I assist you today? You can ask questions, upload images, or use voice c
       image: uploadedImage || undefined,
       timestamp: new Date(),
       isVoice: isListening,
-    };
+    }
 
-    setMessages((prev) => [...prev, userMessage]);
-    setIsLoading(true);
-    setInput("");
-    setUploadedImage(null);
+    const imageToSend = uploadedImage
+    const typedText = input.trim()
+
+    setMessages((prev) => [...prev, userMessage])
+    setIsLoading(true)
+    setInput("")
+    setUploadedImage(null)
 
     try {
-      // Fetch first aid steps from the backend
-      const data = await getFirstAidStepsFromBackend(userMessage.content, selectedLanguage);
+      let data
+
+      if (imageToSend) {
+        // Photo (with or without text): assess the actual situation
+        setAiStatus((prev) => ({ ...prev, vision: "processing" }))
+        data = await assessSituationFromBackend({
+          imageBase64: dataUrlToBase64(imageToSend),
+          description: typedText,
+          language: selectedLanguage,
+        })
+        setAiStatus((prev) => ({ ...prev, vision: "ready" }))
+        handleScanCompleted()
+      } else {
+        // Text only: normal first aid guidance
+        data = await getFirstAidStepsFromBackend(userMessage.content, selectedLanguage)
+        if (data?.steps?.length) setLastFirstAidQuery(userMessage.content)
+      }
 
       if (data && data.steps?.length) {
-        // Add the detailed response to the messages
         setMessages((prev) => [
           ...prev,
           {
@@ -922,15 +1419,13 @@ How can I assist you today? You can ask questions, upload images, or use voice c
             content: data, // Pass the entire response object
             timestamp: new Date(),
             isAI: true,
+            urgencyLevel: data.severity === "severe" ? "high" : undefined,
           },
-        ]);
-        setLastFirstAidQuery(userMessage.content);
+        ])
 
         // Read the first aid steps aloud
-        const stepsText = `Here are the first aid steps: ${data.steps.join(", ")}`;
-        speakText(stepsText);
+        speakText(`Here are the first aid steps: ${data.steps.join(", ")}`)
       } else {
-        // Fallback to general guidance if no steps are returned
         setMessages((prev) => [
           ...prev,
           {
@@ -941,134 +1436,25 @@ How can I assist you today? You can ask questions, upload images, or use voice c
             isAI: true,
             isError: true,
           },
-        ]);
+        ])
       }
     } catch (error) {
-      console.error("Error fetching first aid steps:", error);
+      console.error("Error fetching first aid steps:", error)
+      setAiStatus((prev) => ({ ...prev, vision: "error" }))
       setMessages((prev) => [
         ...prev,
         {
           id: (Date.now() + 1).toString(),
           type: "assistant",
-          content: "Unable to fetch first aid steps. Please try again later.",
+          content: "Unable to get a response. If someone is in danger, call 999 or 112 now.",
           timestamp: new Date(),
           isAI: true,
           isError: true,
         },
-      ]);
-    } finally {
-      setIsLoading(false);
-    }
-  };
-
-  const startFacialAnalysis = async () => {
-    try {
-      const stream = await navigator.mediaDevices.getUserMedia({ video: true })
-      setCameraStream(stream)
-      setIsAnalyzingFace(true)
-      setAiStatus((prev) => ({ ...prev, facial: "processing" }))
-
-      const video = document.createElement("video")
-      video.srcObject = stream
-      video.play()
-
-      video.onloadedmetadata = async () => {
-        // "Scan" for 8 seconds, then analyse
-        setTimeout(async () => {
-          try {
-            const result = await analyzeFacialHealthTensorFlow(video, vitalSigns)
-
-            setAiStatus((prev) => ({ ...prev, facial: "ready" }))
-
-            if (result.success) {
-              setAiHealthAnalysis(result.analysis)
-              setStressLevel(result.analysis.stressLevel)
-              setPainLevel(result.analysis.painLevel)
-              setMentalHealthScore(result.analysis.mentalHealthScore)
-
-              setAchievements((prev) =>
-                prev.map((achievement) => {
-                  if (achievement.id === "3" && achievement.progress < 5) {
-                    const newProgress = achievement.progress + 1
-                    return { ...achievement, progress: newProgress, unlocked: newProgress >= 5 }
-                  }
-                  return achievement
-                }),
-              )
-
-              setAiCoachMessages((prev) => [
-                ...prev,
-                `🔬 AI Health Analysis Complete! Stress: ${result.analysis.stressLevel}%, Pain: ${result.analysis.painLevel}%, Wellness: ${result.analysis.overallWellness}%`,
-              ])
-            } else {
-              setAiStatus((prev) => ({ ...prev, facial: "error" }))
-              setAiCoachMessages((prev) => [...prev, "🔬 AI analysis encountered an issue. Using basic assessment."])
-            }
-          } catch (error) {
-            console.error("AI facial analysis failed:", error)
-            setAiStatus((prev) => ({ ...prev, facial: "error" }))
-          }
-
-          setIsAnalyzingFace(false)
-          stream.getTracks().forEach((track) => track.stop())
-          setCameraStream(null)
-        }, 8000)
-      }
-    } catch (error) {
-      console.error("Camera access denied:", error)
-      setAiStatus((prev) => ({ ...prev, facial: "error" }))
-    }
-  }
-
-  // eslint-disable-next-line no-unused-vars
-  const enableGestureControl = () => {
-    setGestureControl(!gestureControl)
-    if (!gestureControl) {
-      setAiCoachMessages((prev) => [
-        ...prev,
-        "👋 Gesture control switched on (demo). Real hand tracking is not connected yet.",
       ])
+    } finally {
+      setIsLoading(false)
     }
-  }
-
-  // eslint-disable-next-line no-unused-vars
-  const authenticateBiometric = async () => {
-    if ("credentials" in navigator) {
-      try {
-        setBiometricAuth(true)
-        setAiCoachMessages((prev) => [
-          ...prev,
-          "🔐 Biometric sign-in switched on (demo). No real fingerprint or face check is connected yet.",
-        ])
-      } catch (error) {
-        console.error("Biometric auth failed:", error)
-      }
-    }
-  }
-
-  // eslint-disable-next-line no-unused-vars
-  const requestDroneResponse = () => {
-    setDroneResponse(true)
-    setAiCoachMessages((prev) => [
-      ...prev,
-      "🚁 Drone request (demo only): no real drone is dispatched. In an emergency, call " + EMERGENCY_NUMBER + " or 112.",
-    ])
-
-    setTimeout(() => {
-      setDroneResponse(false)
-    }, 5000)
-  }
-
-  // eslint-disable-next-line no-unused-vars
-  const analyzeEnvironment = () => {
-    const alerts = [
-      "🌡️ High temperature (32°C) - Risk of heat exhaustion (demo)",
-      "💨 Poor air quality - Consider wearing a mask (demo)",
-      "🌧️ High humidity (85%) - Stay hydrated (demo)",
-      "☀️ High UV index - Apply sunscreen (demo)",
-    ]
-
-    setEnvironmentalAlerts([alerts[Math.floor(Math.random() * alerts.length)]])
   }
 
   const startAIHealthCoach = () => {
@@ -1140,7 +1526,7 @@ How can I assist you today? You can ask questions, upload images, or use voice c
             <div className="hidden md:flex flex-wrap gap-x-4 gap-y-1">
               <AIStatusIndicator status={aiStatus.location} label="Maps" />
               <AIStatusIndicator status={aiStatus.translation} label="Translate" />
-              <AIStatusIndicator status={aiStatus.facial} label="TensorFlow" />
+              <AIStatusIndicator status={aiStatus.vision} label="Vision" />
             </div>
           </div>
 
@@ -1242,11 +1628,15 @@ How can I assist you today? You can ask questions, upload images, or use voice c
         {/* Tabs */}
         <Tabs value={activeTab} onValueChange={setActiveTab} className="w-full">
           <TabsList
-            className={`grid w-full grid-cols-5 h-auto rounded-full p-1.5 shadow-sm ${darkMode ? "bg-gray-800" : "bg-white"}`}
+            className={`grid w-full grid-cols-6 h-auto rounded-full p-1.5 shadow-sm ${darkMode ? "bg-gray-800" : "bg-white"}`}
           >
             <TabsTrigger value="chat" className={TAB_CLASS}>
               <Bot className="w-4 h-4" />
               <span className="hidden sm:inline">AI Chat</span>
+            </TabsTrigger>
+            <TabsTrigger value="scan" className={TAB_CLASS}>
+              <Eye className="w-4 h-4" />
+              <span className="hidden sm:inline">Scan</span>
             </TabsTrigger>
             <TabsTrigger value="clinics" className={TAB_CLASS}>
               <MapPin className="w-4 h-4" />
@@ -1288,21 +1678,21 @@ How can I assist you today? You can ask questions, upload images, or use voice c
                   <div className="bg-[#02595A] p-3 rounded-full w-fit mx-auto mb-3">
                     <Brain className="w-6 h-6 text-white" />
                   </div>
-                  <h3 className="font-semibold text-sm">OpenAI Diagnosis</h3>
-                  <p className={`text-xs ${mutedText}`}>GPT-powered medical analysis</p>
+                  <h3 className="font-semibold text-sm">AI First Aid</h3>
+                  <p className={`text-xs ${mutedText}`}>Step-by-step guidance</p>
                 </CardContent>
               </Card>
 
               <Card
                 className={`cursor-pointer transition-transform duration-200 hover:-translate-y-1 ${cardCls}`}
-                onClick={() => fileInputRef.current?.click()}
+                onClick={() => setActiveTab("scan")}
               >
                 <CardContent className="p-4 text-center">
                   <div className="bg-[#0a7a77] p-3 rounded-full w-fit mx-auto mb-3">
                     <Eye className="w-6 h-6 text-white" />
                   </div>
-                  <h3 className="font-semibold text-sm">TensorFlow Vision</h3>
-                  <p className={`text-xs ${mutedText}`}>Advanced image analysis</p>
+                  <h3 className="font-semibold text-sm">Situation Scanner</h3>
+                  <p className={`text-xs ${mutedText}`}>Assess a scene from a photo</p>
                 </CardContent>
               </Card>
 
@@ -1311,8 +1701,8 @@ How can I assist you today? You can ask questions, upload images, or use voice c
                   <div className="bg-[#03302F] p-3 rounded-full w-fit mx-auto mb-3">
                     <Globe className="w-6 h-6 text-white" />
                   </div>
-                  <h3 className="font-semibold text-sm">Google Translate</h3>
-                  <p className={`text-xs ${mutedText}`}>13+ Kenyan languages</p>
+                  <h3 className="font-semibold text-sm">Translation</h3>
+                  <p className={`text-xs ${mutedText}`}>English and Kiswahili</p>
                 </CardContent>
               </Card>
             </div>
@@ -1414,6 +1804,17 @@ How can I assist you today? You can ask questions, upload images, or use voice c
                               </Badge>
                             )}
                           </div>
+
+                          {message.urgencyLevel === "high" && (
+                            <Button
+                              size="sm"
+                              onClick={() => window.open(`tel:${EMERGENCY_NUMBER}`, "_self")}
+                              className="mt-3 w-full rounded-full bg-[#FD7963] hover:bg-[#f2644d] text-white font-bold"
+                            >
+                              <Phone className="w-4 h-4 mr-2" />
+                              Call {EMERGENCY_NUMBER} now
+                            </Button>
+                          )}
                         </div>
                         <p className={`text-xs mt-1 px-1 ${darkMode ? "text-gray-400" : "text-gray-500"}`}>
                           {message.timestamp.toLocaleTimeString()}
@@ -1524,6 +1925,44 @@ How can I assist you today? You can ask questions, upload images, or use voice c
             </div>
           </TabsContent>
 
+          {/* ---------------- SCAN TAB ---------------- */}
+          <TabsContent value="scan" className="space-y-6">
+            <Card className={cardCls}>
+              <CardHeader>
+                <CardTitle className="flex items-center gap-2 text-xl font-extrabold">
+                  <Mic className="w-5 h-5 text-[#02595A]" />
+                  Talk to Zuri
+                </CardTitle>
+                <p className={`text-sm ${mutedText}`}>
+                  Speak, point your camera, and Zuri talks you through it step by step.
+                </p>
+              </CardHeader>
+              <CardContent>
+                <ZuriLive language={selectedLanguage} darkMode={darkMode} mutedText={mutedText} />
+              </CardContent>
+            </Card>
+
+            <Card className={cardCls}>
+              <CardHeader>
+                <CardTitle className="flex items-center gap-2 text-xl font-extrabold">
+                  <Eye className="w-5 h-5 text-[#02595A]" />
+                  Photo check
+                </CardTitle>
+                <p className={`text-sm ${mutedText}`}>
+                  Point the camera at the scene or upload a photo. Zuri checks the situation and tells you what to do next.
+                </p>
+              </CardHeader>
+              <CardContent>
+                <SituationScanner
+                  language={selectedLanguage}
+                  darkMode={darkMode}
+                  mutedText={mutedText}
+                  onAssessed={handleScanCompleted}
+                />
+              </CardContent>
+            </Card>
+          </TabsContent>
+
           {/* ---------------- CLINICS TAB ---------------- */}
           <TabsContent value="clinics" className="space-y-6">
             {showClinics && nearbyClinics.length > 0 ? (
@@ -1560,7 +1999,7 @@ How can I assist you today? You can ask questions, upload images, or use voice c
                               {clinic.isOpen ? "Open" : "Closed"}
                             </Badge>
                             <span className="text-sm text-gray-500">{clinic.type}</span>
-                            {clinic.specializations && (
+                            {clinic.specializations?.length > 0 && (
                               <Badge variant="outline" className="text-xs">
                                 <Stethoscope className="w-3 h-3 mr-1" />
                                 {clinic.specializations[0]}
@@ -1826,80 +2265,9 @@ How can I assist you today? You can ask questions, upload images, or use voice c
           {/* ---------------- AI TECH TAB ---------------- */}
           <TabsContent value="futuristic" className="space-y-6">
             <DemoNotice darkMode={darkMode}>
-              <strong>Experimental / demo features:</strong> the drone, gesture, biometric, predictions, devices and
-              community network on this tab are samples. They are not connected to real services yet.
+              <strong>Experimental / demo features:</strong> the predictions and wellness coach on this tab are samples.
+              They are not connected to real services yet.
             </DemoNotice>
-
-            <Card className={cardCls}>
-              <CardHeader>
-                <CardTitle className="flex items-center gap-2 text-xl font-extrabold">
-                  <Brain className="w-5 h-5 text-[#02595A]" />
-                  TensorFlow Real-time Health Analysis
-                  {aiStatus.facial === "processing" && <Loader2 className="w-4 h-4 animate-spin text-yellow-500" />}
-                </CardTitle>
-              </CardHeader>
-              <CardContent>
-                <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
-                  {/* LEFT: scan button stretched to the full height of the results column */}
-                  <div className="flex flex-col">
-                    <Button
-                      onClick={startFacialAnalysis}
-                      disabled={isAnalyzingFace}
-                      className="w-full flex-1 min-h-[160px] flex flex-col items-center justify-center gap-3 text-base rounded-3xl bg-[#03302F] hover:bg-[#02595A] text-white"
-                    >
-                      {isAnalyzingFace ? (
-                        <>
-                          <Loader2 className="w-10 h-10 animate-spin" />
-                          AI Analyzing Face...
-                        </>
-                      ) : (
-                        <>
-                          <Eye className="w-10 h-10" />
-                          Scan Face for AI Analysis
-                        </>
-                      )}
-                    </Button>
-                  </div>
-
-                  {/* RIGHT: results */}
-                  <div className="space-y-4">
-                    <div className={`p-4 rounded-2xl ${darkMode ? "bg-gray-700/50" : "bg-[#DDF5EE]"}`}>
-                      <h4 className="font-semibold mb-2 flex items-center gap-2">
-                        <Bot className="w-4 h-4" />
-                        AI Stress Level
-                      </h4>
-                      <Progress value={stressLevel} className="mb-2" />
-                      <p className="text-sm">
-                        {stressLevel}% - AI Assessment: {stressLevel > 70 ? "High" : stressLevel > 40 ? "Moderate" : "Low"}
-                      </p>
-                    </div>
-
-                    <div className={`p-4 rounded-2xl ${darkMode ? "bg-gray-700/50" : "bg-[#DDF5EE]"}`}>
-                      <h4 className="font-semibold mb-2 flex items-center gap-2">
-                        <Bot className="w-4 h-4" />
-                        AI Pain Detection
-                      </h4>
-                      <Progress value={painLevel} className="mb-2" />
-                      <p className="text-sm">
-                        {painLevel}% - AI Assessment: {painLevel > 70 ? "Severe" : painLevel > 40 ? "Moderate" : "Minimal"}
-                      </p>
-                    </div>
-
-                    <div className={`p-4 rounded-2xl ${darkMode ? "bg-gray-700/50" : "bg-[#DDF5EE]"}`}>
-                      <h4 className="font-semibold mb-2 flex items-center gap-2">
-                        <Bot className="w-4 h-4" />
-                        AI Wellness Score
-                      </h4>
-                      <Progress value={mentalHealthScore} className="mb-2" />
-                      <p className="text-sm">
-                        {mentalHealthScore}/100 - AI Assessment:{" "}
-                        {mentalHealthScore > 80 ? "Excellent" : mentalHealthScore > 60 ? "Good" : "Needs Attention"}
-                      </p>
-                    </div>
-                  </div>
-                </div>
-              </CardContent>
-            </Card>
 
             {/* Health predictions */}
             <Card className={cardCls}>
@@ -1965,32 +2333,6 @@ How can I assist you today? You can ask questions, upload images, or use voice c
                         <Bot className="h-4 w-4 text-yellow-600" />
                         <AlertDescription className={darkMode ? "text-yellow-300" : "text-yellow-800"}>
                           {message}
-                        </AlertDescription>
-                      </Alert>
-                    ))}
-                  </div>
-                </CardContent>
-              </Card>
-            )}
-
-            {environmentalAlerts.length > 0 && (
-              <Card className={cardCls}>
-                <CardHeader>
-                  <CardTitle className="flex items-center gap-2 text-xl font-extrabold">
-                    <AlertTriangle className="w-5 h-5 text-orange-500" />
-                    Environmental Alerts
-                  </CardTitle>
-                </CardHeader>
-                <CardContent>
-                  <div className="space-y-2">
-                    {environmentalAlerts.map((alertText, index) => (
-                      <Alert
-                        key={index}
-                        className={`rounded-2xl ${darkMode ? "bg-orange-900/20 border-orange-700" : "bg-orange-50 border-orange-200"}`}
-                      >
-                        <Bot className="h-4 w-4 text-orange-600" />
-                        <AlertDescription className={darkMode ? "text-orange-300" : "text-orange-800"}>
-                          {alertText}
                         </AlertDescription>
                       </Alert>
                     ))}

@@ -1,5 +1,8 @@
 from dotenv import load_dotenv
 load_dotenv()
+import base64
+from src.vision import assess
+from src.coach import coach_turn
 
 import requests
 from flask import Flask, request, jsonify
@@ -123,6 +126,39 @@ def image_analysis():
         "status": "not_implemented"
     }), 501
 
+@app.route("/api/assess-situation", methods=["POST"])
+def assess_situation():
+    data = get_json_body()
+    description = (data.get("description") or "").strip()
+    image_b64 = data.get("image_base64")
+    language = data.get("language", "en")
+
+    if not description and not image_b64:
+        return jsonify({"error": "Provide a photo or a description."}), 400
+
+    image_bytes = None
+    if image_b64:
+        try:
+            image_bytes = base64.b64decode(image_b64, validate=True)
+        except Exception:
+            return jsonify({"error": "Invalid image data."}), 400
+
+    return jsonify(assess(image_bytes, description, language)), 200
+
+@app.route("/api/coach", methods=["POST"])
+def coach():
+    data = get_json_body()
+    user_text = (data.get("text") or "").strip()
+    image_b64 = data.get("image_base64")
+    image_bytes = None
+    if image_b64:
+        try:
+            image_bytes = base64.b64decode(image_b64, validate=True)
+        except Exception:
+            return jsonify({"error": "Invalid image data."}), 400
+    if not user_text and not image_bytes:
+        return jsonify({"error": "Nothing to respond to."}), 400
+    return jsonify(coach_turn(data.get("history"), user_text, image_bytes, data.get("language", "en"))), 200
 
 # 5. Situation analysis
 @app.route("/api/situation-analysis", methods=["POST"])
